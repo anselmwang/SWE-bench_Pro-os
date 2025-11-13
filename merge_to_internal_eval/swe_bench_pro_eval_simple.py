@@ -251,85 +251,6 @@ def collect_outputs_local(workspace_dir, output_dir, uid, prefix):
         return None
 
 
-def eval_with_modal(patch, sample, output_dir, dockerhub_username, scripts_dir, prefix="", redo=False, block_network=False, docker_platform=None):
-    if modal is None:
-        raise RuntimeError("modal is not installed. Install it or run with --use_local_docker")
-    uid = sample["instance_id"]
-    existing_output, output_path, workspace_dir = prepare_run(uid, output_dir, prefix, redo)
-    if existing_output is not None:
-        return existing_output
-
-    sandbox = None
-    
-    print(f"Running evaluation for {uid}")
-    try:
-        write_patch_snapshot(output_dir, uid, prefix, patch)
-
-        try:
-            files, entryscript_content = assemble_workspace_files(uid, scripts_dir, patch, sample)
-        except FileNotFoundError as e:
-            print(f"Error loading scripts for {uid}: {e}")
-            return None
-
-        app = modal.App.lookup(name="swe-bench-pro-eval", create_if_missing=True)
-        
-        # Use Docker Hub image instead of ECR
-        dockerhub_image_uri = get_dockerhub_image_uri(uid, dockerhub_username, sample.get("repo", ""))
-        print(f"Using Docker Hub image: {dockerhub_image_uri}")
-        
-        image = modal.Image.from_registry(
-            dockerhub_image_uri
-        )
-
-        sandbox = modal.Sandbox.create(
-            image=image,
-            app=app,
-            timeout=60 * 60,
-            cpu=(1, 4),
-            memory=(5 * 1024, 30 * 1024),
-            block_network=block_network,
-        )
-        
-        process = sandbox.exec("mkdir", "-p", "/workspace")
-        process.wait()
-        
-        write_files_modal(sandbox, files)
-            
-        process = sandbox.exec("bash", "/workspace/entryscript.sh")
-        process.wait()
-        
-        # Check if the process was successful
-        if process.returncode != 0:
-            print(f"Entryscript failed for {uid} with return code: {process.returncode}")
-            # Get stderr from the process directly (note: this may not work with all Modal versions)
-            try:
-                stderr_content = getattr(process, 'stderr', None)
-                if stderr_content and hasattr(stderr_content, 'read'):
-                    error_details = stderr_content.read()
-                    if error_details:
-                        print(f"Error details for {uid}:")
-                        print(error_details[:1000])  # Print first 1000 chars
-            except Exception as e:
-                print(f"Failed to read stderr for {uid}: {e}")
-            
-        output = collect_outputs_modal(sandbox, output_dir, uid, prefix)
-        if output is None:
-            return None
-        save_entryscript_copy(output_dir, uid, prefix, entryscript_content)
-            
-        return output
-    except Exception as e:
-        print(f"Error in eval_with_modal for {uid}: {repr(e)}")
-        print(f"Error type: {type(e)}")
-        return None
-    finally:
-        if sandbox:
-            try:
-                sandbox.terminate()
-            except Exception:
-                pass
-
-
 def eval_with_docker(patch, sample, output_dir, dockerhub_username, scripts_dir, prefix="", redo=False, block_network=False, docker_platform=None):
     if docker is None:
         raise RuntimeError("docker SDK is not installed. Install via 'pip install docker' or run without --use_local_docker")
@@ -495,21 +416,47 @@ def main():
     # Use ThreadPoolExecutor to run evaluations in parallel
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.num_workers) as executor:
         # Create a dictionary mapping futures to their patch samples for progress tracking
-        future_to_patch = {
-            executor.submit(
+        future_to_patch = {}
+        
+        for patch_sample in valid_patches:
+            # Extract and prepare parameter values
+            instance_id = patch_sample["instance_id"]
+            patch_content = patch_sample.get("model_patch", patch_sample.get("patch", ""))
+            raw_sample = raw_sample_df.loc[instance_id]
+            prefix = patch_sample.get("prefix", "")
+            docker_platform_param = (args.docker_platform or detected_platform) if args.use_local_docker else None
+            
+            # Print parameter values nicely
+            print(f"\n{'='*60}")
+            print(f"Submitting evaluation job for: {instance_id}")
+            print(f"{'='*60}")
+            print(f"  eval_fn: {eval_fn.__name__}")
+            print(f"  patch_content (length): {len(patch_content)} characters")
+            print(f"  patch_content (preview): {patch_content[:100]}{'...' if len(patch_content) > 100 else ''}")
+            print(f"  raw_sample.name: {raw_sample.name}")
+            print(f"  output_dir: {args.output_dir}")
+            print(f"  dockerhub_username: {args.dockerhub_username}")
+            print(f"  scripts_dir: {args.scripts_dir}")
+            print(f"  prefix: '{prefix}'")
+            print(f"  redo: True")
+            print(f"  block_network: {args.block_network}")
+            print(f"  docker_platform: {docker_platform_param}")
+            print(f"{'='*60}")
+            
+            # Submit the job
+            future = executor.submit(
                 eval_fn,
-                patch_sample.get("model_patch", patch_sample.get("patch", "")),
-                raw_sample_df.loc[patch_sample["instance_id"]],
+                patch_content,
+                raw_sample,
                 args.output_dir,
                 args.dockerhub_username,
                 args.scripts_dir,
-                prefix=patch_sample.get("prefix", ""),
+                prefix=prefix,
                 redo=True,
                 block_network=args.block_network,
-                docker_platform=(args.docker_platform or detected_platform) if args.use_local_docker else None,
-            ): patch_sample
-            for patch_sample in valid_patches
-        }
+                docker_platform=docker_platform_param,
+            )
+            future_to_patch[future] = patch_sample
 
         # Track progress with tqdm and show running accuracy
         pbar = tqdm(concurrent.futures.as_completed(future_to_patch), total=len(valid_patches))
