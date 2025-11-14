@@ -274,6 +274,59 @@ def save_outputs_to_dir(output_data, output_dir, uid, prefix):
         with open(os.path.join(uid_dir, f"{prefix}_output.json"), "w") as f:
             json.dump(output_data['parsed_output'], f)
 
+def run_docker_container_and_read_outputs(workspace_dir, files, uid, dockerhub_username, repo_name, docker_platform=None, block_network=False):
+    """Write files to workspace, run Docker container, and read outputs"""
+    write_files_local(workspace_dir, files)
+
+    # Run container via Docker SDK
+    dockerhub_image_uri = get_dockerhub_image_uri(uid, dockerhub_username, repo_name)
+    print(f"Using Docker Hub image: {dockerhub_image_uri}")
+
+    client = docker.from_env()
+    try:
+        if docker_platform:
+            client.images.pull(dockerhub_image_uri, platform=docker_platform)
+        else:
+            client.images.pull(dockerhub_image_uri)
+    except Exception as pull_err:
+        # If pull fails, fall back to a local image if present; otherwise, fail this run
+        try:
+            client.images.get(dockerhub_image_uri)
+            print(f"Using locally available image: {dockerhub_image_uri}")
+        except Exception:
+            print(f"Failed to pull or find image locally for {uid}: {pull_err}")
+            return None
+
+    abs_workspace_dir = os.path.abspath(workspace_dir)
+    volumes = {abs_workspace_dir: {"bind": "/workspace", "mode": "rw"}}
+    run_kwargs = {
+        "volumes": volumes,
+        "detach": True,
+        "remove": True,
+        "entrypoint": "/bin/bash",  # Override image entrypoint
+        "command": ["-c", "bash /workspace/entryscript.sh"],
+    }
+    if block_network:
+        run_kwargs["network_mode"] = "none"
+    # Optional platform override (useful on Apple Silicon)
+    if docker_platform:
+        run_kwargs["platform"] = docker_platform
+
+    container = client.containers.run(
+        dockerhub_image_uri,
+        **run_kwargs,
+    )
+
+    result = container.wait()
+    status_code = result.get("StatusCode", 1) if isinstance(result, dict) else 1
+    if status_code != 0:
+        print(f"Entryscript failed for {uid} with return code: {status_code}")
+    
+    # Read outputs from workspace directory
+    output_data = read_workspace_outputs(workspace_dir)
+    
+    return output_data
+
 
 def eval_with_docker(patch, sample, output_dir, dockerhub_username, scripts_dir, prefix="", redo=False, block_network=False, docker_platform=None):
     if docker is None:
@@ -292,54 +345,15 @@ def eval_with_docker(patch, sample, output_dir, dockerhub_username, scripts_dir,
             print(f"Error loading scripts for {uid}: {e}")
             return None
         write_patch_snapshot(output_dir, uid, prefix, patch)
-        write_files_local(workspace_dir, files)
-
-        # Run container via Docker SDK
-        dockerhub_image_uri = get_dockerhub_image_uri(uid, dockerhub_username, sample.get("repo", ""))
-        print(f"Using Docker Hub image: {dockerhub_image_uri}")
-
-        client = docker.from_env()
-        try:
-            if docker_platform:
-                client.images.pull(dockerhub_image_uri, platform=docker_platform)
-            else:
-                client.images.pull(dockerhub_image_uri)
-        except Exception as pull_err:
-            # If pull fails, fall back to a local image if present; otherwise, fail this run
-            try:
-                client.images.get(dockerhub_image_uri)
-                print(f"Using locally available image: {dockerhub_image_uri}")
-            except Exception:
-                print(f"Failed to pull or find image locally for {uid}: {pull_err}")
-                return None
-
-        abs_workspace_dir = os.path.abspath(workspace_dir)
-        volumes = {abs_workspace_dir: {"bind": "/workspace", "mode": "rw"}}
-        run_kwargs = {
-            "volumes": volumes,
-            "detach": True,
-            "remove": True,
-            "entrypoint": "/bin/bash",  # Override image entrypoint
-            "command": ["-c", "bash /workspace/entryscript.sh"],
-        }
-        if block_network:
-            run_kwargs["network_mode"] = "none"
-        # Optional platform override (useful on Apple Silicon)
-        if docker_platform:
-            run_kwargs["platform"] = docker_platform
-
-        container = client.containers.run(
-            dockerhub_image_uri,
-            **run_kwargs,
-        )
-
-        result = container.wait()
-        status_code = result.get("StatusCode", 1) if isinstance(result, dict) else 1
-        if status_code != 0:
-            print(f"Entryscript failed for {uid} with return code: {status_code}")
         
-        # Read outputs from workspace directory
-        output_data = read_workspace_outputs(workspace_dir)
+        # Run Docker container and read outputs
+        output_data = run_docker_container_and_read_outputs(
+            workspace_dir, files, uid, dockerhub_username, sample.get("repo", ""), 
+            docker_platform=docker_platform, block_network=block_network
+        )
+        
+        if output_data is None:
+            return None
         
         # Save outputs to output directory
         save_outputs_to_dir(output_data, output_dir, uid, prefix)
