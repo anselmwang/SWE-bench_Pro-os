@@ -222,33 +222,57 @@ def collect_outputs_modal(sandbox, output_dir, uid, prefix):
         return None
 
 
-def collect_outputs_local(workspace_dir, output_dir, uid, prefix):
-    def _copy_safe(src_name, dest_name):
-        src_path = os.path.join(workspace_dir, src_name)
-        dest_path = os.path.join(output_dir, uid, dest_name)
-        try:
-            with open(src_path, "r") as f_in:
-                content = f_in.read()
-        except FileNotFoundError:
-            content = ""
-        with open(dest_path, "w") as f_out:
-            f_out.write(content if content is not None else "")
-
-    _copy_safe("stdout.log", f"{prefix}_stdout.log")
-    _copy_safe("stderr.log", f"{prefix}_stderr.log")
-
-    # Then try to read output.json
+def read_workspace_outputs(workspace_dir):
+    """Read all output files from workspace directory"""
+    output_data = {
+        'stdout_content': '',
+        'stderr_content': '',
+        'parsed_output': None
+    }
+    
+    # Read stdout.log
     try:
-        with open(os.path.join(workspace_dir, "output.json"), "r") as f_in:
-            output = json.load(f_in)
-            with open(os.path.join(output_dir, uid, f"{prefix}_output.json"), "w") as f:
-                json.dump(output, f)
-            return output
+        with open(os.path.join(workspace_dir, "stdout.log"), "r") as f:
+            output_data['stdout_content'] = f.read()
     except FileNotFoundError:
-        print(
-            f"Warning: output.json not found for {uid}. Check {prefix}_stdout.log and {prefix}_stderr.log for details"
-        )
-        return None
+        output_data['stdout_content'] = ""
+    
+    # Read stderr.log
+    try:
+        with open(os.path.join(workspace_dir, "stderr.log"), "r") as f:
+            output_data['stderr_content'] = f.read()
+    except FileNotFoundError:
+        output_data['stderr_content'] = ""
+    
+    # Read and parse output.json
+    try:
+        with open(os.path.join(workspace_dir, "output.json"), "r") as f:
+            output_data['parsed_output'] = json.load(f)
+    except FileNotFoundError:
+        output_data['parsed_output'] = None
+    
+    return output_data
+
+def save_outputs_to_dir(output_data, output_dir, uid, prefix):
+    """Save output data to the specified output directory"""
+    # Ensure output directory exists
+    uid_dir = os.path.join(output_dir, uid)
+    os.makedirs(uid_dir, exist_ok=True)
+    
+    # Save stdout log
+    with open(os.path.join(uid_dir, f"{prefix}_stdout.log"), "w") as f:
+        content = output_data['stdout_content']
+        f.write(content if content is not None else "")
+    
+    # Save stderr log
+    with open(os.path.join(uid_dir, f"{prefix}_stderr.log"), "w") as f:
+        content = output_data['stderr_content']
+        f.write(content if content is not None else "")
+    
+    # Save output.json
+    if output_data['parsed_output'] is not None:
+        with open(os.path.join(uid_dir, f"{prefix}_output.json"), "w") as f:
+            json.dump(output_data['parsed_output'], f)
 
 
 def eval_with_docker(patch, sample, output_dir, dockerhub_username, scripts_dir, prefix="", redo=False, block_network=False, docker_platform=None):
@@ -267,8 +291,8 @@ def eval_with_docker(patch, sample, output_dir, dockerhub_username, scripts_dir,
         except FileNotFoundError as e:
             print(f"Error loading scripts for {uid}: {e}")
             return None
-        write_files_local(workspace_dir, files)
         write_patch_snapshot(output_dir, uid, prefix, patch)
+        write_files_local(workspace_dir, files)
 
         # Run container via Docker SDK
         dockerhub_image_uri = get_dockerhub_image_uri(uid, dockerhub_username, sample.get("repo", ""))
@@ -313,13 +337,24 @@ def eval_with_docker(patch, sample, output_dir, dockerhub_username, scripts_dir,
         status_code = result.get("StatusCode", 1) if isinstance(result, dict) else 1
         if status_code != 0:
             print(f"Entryscript failed for {uid} with return code: {status_code}")
-        # Collect outputs and logs, and save entryscript for reference
-        output = collect_outputs_local(workspace_dir, output_dir, uid, prefix)
-        if output is None:
+        
+        # Read outputs from workspace directory
+        output_data = read_workspace_outputs(workspace_dir)
+        
+        # Save outputs to output directory
+        save_outputs_to_dir(output_data, output_dir, uid, prefix)
+        
+        # Check if we got valid parsed output
+        if output_data['parsed_output'] is None:
+            print(
+                f"Warning: output.json not found for {uid}. Check {prefix}_stdout.log and {prefix}_stderr.log for details"
+            )
             return None
+        
+        # Save entryscript for reference
         save_entryscript_copy(output_dir, uid, prefix, entryscript_content)
 
-        return output
+        return output_data['parsed_output']
     except Exception as e:
         print(f"Error in eval_with_docker for {uid}: {repr(e)}")
         print(f"Error type: {type(e)}")
